@@ -1,0 +1,14 @@
+{
+  "name": "chess-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chess Platform — single-file chess app with P2P online multiplayer (WebRTC/PeerJS)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "peer": "^1.0.2"
+  }
+}

@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Chess Platform</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
-<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<script src="vendor/chess.js"></script>
+<script src="vendor/peerjs.min.js"></script>
 <style>
 :root {
   --bg: #f2f3f7; --surface: #ffffff; --surface-2: #f7f8fb;
@@ -466,7 +466,7 @@ footer { padding: 20px; text-align: center; color: var(--text-muted); font-size:
         <h2>ℹ️ Как это работает</h2>
         <p style="color:var(--text-muted);font-size:13px;line-height:1.6">
           Соединение устанавливается напрямую между браузерами через WebRTC (P2P).
-          Сигналинг — через публичный PeerJS-сервер, сам игровой трафик идёт напрямую.
+          Сигналинг — через встроенный сервер на этом же сайте (или публичное PeerJS-облако, если сайт открыт со статики); игровой трафик идёт напрямую.
           Каждый ход валидируется chess.js на обеих сторонах — нелегальный ход приведёт к разрыву.
         </p>
       </div>
@@ -550,7 +550,7 @@ footer { padding: 20px; text-align: center; color: var(--text-muted); font-size:
     </section>
   </main>
   <footer>
-    ♟ Chess Platform — single-file edition · Онлайн через WebRTC (PeerJS).
+    ♟ Chess Platform · Онлайн через WebRTC (PeerJS) · Приватные комнаты по коду.
   </footer>
 </div>
 
@@ -1402,15 +1402,79 @@ function startSpectate() {
 /* =====================================================
    ONLINE — CONNECTION
 ===================================================== */
-const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ],
-  },
+const ICE_SERVERS = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    // TURN, шедшие в дефолтной конфигурации PeerJS (официальные demo-серверы PeerJS)
+    { urls: 'turn:eu-0.turn.peerjs.com:3478', username: 'peerjs', credential: 'peerjsp' },
+    { urls: 'turn:us-0.turn.peerjs.com:3478', username: 'peerjs', credential: 'peerjsp' },
+    // Публичный TURN (Open Relay) — запасной путь для симметричных NAT. Если недоступен — игнорируется.
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turns:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+  ],
 };
+// Публичное PeerJS-облако — запасной сигналинг (например, на статичном хостинге вроде GitHub Pages).
+const PEER_CLOUD_CONFIG = { debug: 1, config: ICE_SERVERS };
+
+// Сигналинг через тот же origin (Node-сервер отдаёт broker на /peerjs).
+// Безопасный вариант по умолчанию при любом хосте/порту этой страницы.
+function sameOriginPeerOptions() {
+  const secure = location.protocol === 'https:';
+  const port = location.port ? Number(location.port) : (secure ? 443 : 80);
+  return { debug: 1, config: ICE_SERVERS, host: location.hostname, port, path: '/peerjs', secure };
+}
+
+/**
+ * Создаёт Peer с автоматическим откатом:
+ * сначала пробуем сигналинг на этом же origin (/peerjs),
+ * если он недоступен — прозрачно переключаемся на публичное PeerJS-облако.
+ * callbacks: { onOpen(id), onConnection(conn), onError(err) }
+ */
+function makePeer(id, callbacks) {
+  let opened = false;
+  const useCloudOnly = location.protocol === 'file:';
+
+  function build(useCloud) {
+    const opts = useCloud ? PEER_CLOUD_CONFIG : sameOriginPeerOptions();
+    return id ? new Peer(id, opts) : new Peer(opts);
+  }
+
+  function wire(useCloud) {
+    const p = build(useCloud);
+    state.online.peer = p;
+
+    const timer = setTimeout(() => {
+      if (opened || useCloud || p.destroyed) return;
+      console.warn('[peer] same-origin сигналинг недоступен, откат на PeerJS cloud');
+      try { p.destroy(); } catch {}
+      wire(true);
+    }, 6000);
+
+    p.on('open', (peerId) => {
+      opened = true;
+      clearTimeout(timer);
+      if (callbacks.onOpen) callbacks.onOpen(peerId);
+    });
+    p.on('connection', (conn) => { if (callbacks.onConnection) callbacks.onConnection(conn); });
+    p.on('error', (err) => {
+      clearTimeout(timer);
+      const transient = err && ['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type);
+      if (!useCloud && !opened && transient) {
+        console.warn('[peer] ошибка сигналинга:', err.type, '— откат на PeerJS cloud');
+        try { p.destroy(); } catch {}
+        wire(true);
+        return;
+      }
+      if (callbacks.onError) callbacks.onError(err);
+    });
+  }
+
+  wire(useCloudOnly);
+}
 
 function genRoomId() {
   const chars = 'abcdefghijkmnpqrstuvwxyz0123456789';
@@ -1442,23 +1506,21 @@ function createRoom() {
   const roomId = genRoomId();
   state.online.role = 'host';
   state.online.roomId = roomId;
-  const peer = new Peer(roomId, PEER_CONFIG);
-  state.online.peer = peer;
 
   showOnlineStatus('Ожидание соперника...',
     'Отправьте другу код или ссылку. Игра начнётся автоматически.', true, roomId);
 
-  peer.on('open', () => {
-    console.log('[peer] host ready', roomId);
-  });
-  peer.on('connection', (conn) => {
-    if (state.online.conn) { try { conn.close(); } catch {} return; }
-    setupConnection(conn, 'host');
-  });
-  peer.on('error', (err) => {
-    console.error('[peer] error', err);
-    showToast('Ошибка соединения: ' + err.type, 'error');
-    hideOnlineStatus();
+  makePeer(roomId, {
+    onOpen: () => console.log('[peer] host ready', roomId),
+    onConnection: (conn) => {
+      if (state.online.conn) { try { conn.close(); } catch {} return; }
+      setupConnection(conn, 'host');
+    },
+    onError: (err) => {
+      console.error('[peer] error', err);
+      showToast('Ошибка соединения: ' + (err && err.type ? err.type : err), 'error');
+      hideOnlineStatus();
+    },
   });
 }
 
@@ -1472,27 +1534,26 @@ function joinRoom(roomId) {
   state.online.roomId = roomId;
   showOnlineStatus('Подключение...', 'Устанавливаем связь с комнатой ' + roomId, false);
 
-  const peer = new Peer(PEER_CONFIG);
-  state.online.peer = peer;
-
-  peer.on('open', () => {
-    const conn = peer.connect(roomId, { reliable: true });
-    conn.on('open', () => {
-      setupConnection(conn, 'guest');
-    });
-    conn.on('error', (err) => {
-      showToast('Не удалось подключиться: ' + err.type, 'error');
+  makePeer(null, {
+    onOpen: () => {
+      const conn = state.online.peer.connect(roomId, { reliable: true });
+      conn.on('open', () => {
+        setupConnection(conn, 'guest');
+      });
+      conn.on('error', (err) => {
+        showToast('Не удалось подключиться: ' + (err && err.type ? err.type : err), 'error');
+        hideOnlineStatus();
+      });
+    },
+    onError: (err) => {
+      console.error('[peer] error', err);
+      if (err && err.type === 'peer-unavailable') {
+        showToast('Комната не найдена или уже занята', 'error');
+      } else {
+        showToast('Ошибка: ' + (err && err.type ? err.type : err), 'error');
+      }
       hideOnlineStatus();
-    });
-  });
-  peer.on('error', (err) => {
-    console.error('[peer] error', err);
-    if (err.type === 'peer-unavailable') {
-      showToast('Комната не найдена или уже занята', 'error');
-    } else {
-      showToast('Ошибка: ' + err.type, 'error');
-    }
-    hideOnlineStatus();
+    },
   });
 }
 
@@ -1593,7 +1654,7 @@ function updateConnBadge() {
   if (details && state.online.role) {
     const role = state.online.role === 'host' ? 'Хост' : 'Гость';
     const color = state.online.myColor === 'w' ? 'белые' : state.online.myColor === 'b' ? 'чёрные' : '—';
-    details.textContent = `${role} · ваши цвет: ${color} · комната: ${state.online.roomId || '—'}`;
+    details.textContent = `${role} · ваш цвет: ${color} · комната: ${state.online.roomId || '—'}`;
   }
 }
 
@@ -1940,42 +2001,44 @@ function tryMatchSlot(id, tc) {
     let settled = false;
     let settle = (val) => { if (!settled) { settled = true; resolve(val); } }; // let, не const
 
-    const hostPeer = new Peer(id, PEER_CONFIG);
-    let hostTimeout = setTimeout(() => {
+    let hostTimeout = null;
+    const abortSlot = () => {
       if (!settled) {
-        try { hostPeer.destroy(); } catch {}
+        try { state.online.peer && state.online.peer.destroy(); } catch {}
         settle('timeout');
       }
-    }, 7000);
+    };
+    hostTimeout = setTimeout(abortSlot, 7000);
 
-    hostPeer.on('open', () => {
-      showOnlineStatus('Ожидание соперника...', 'Вы в лобби, ждём подключения до 7 секунд...', false);
-      state.online.peer = hostPeer;
-      state.online.role = 'host';
-      state.online.roomId = id;
-      hostPeer.on('connection', (conn) => {
+    makePeer(id, {
+      onOpen: () => {
+        clearTimeout(hostTimeout);
+        hostTimeout = setTimeout(abortSlot, 7000);
+        showOnlineStatus('Ожидание соперника...', 'Вы в лобби, ждём подключения до 7 секунд...', false);
+        state.online.role = 'host';
+        state.online.roomId = id;
+      },
+      onConnection: (conn) => {
         clearTimeout(hostTimeout);
         state.timeCategory = tc;
         setupConnection(conn, 'host');
         settle('playing');
-      });
-    });
-
-    hostPeer.on('error', (err) => {
-      clearTimeout(hostTimeout);
-      try { hostPeer.destroy(); } catch {}
-      if (err.type === 'unavailable-id') {
-        attemptJoinSlot(id, tc).then((r) => settle(r === 'joined' ? 'playing' : 'timeout'));
-      } else {
-        settle('timeout');
-      }
+      },
+      onError: (err) => {
+        clearTimeout(hostTimeout);
+        if (err && err.type === 'unavailable-id') {
+          attemptJoinSlot(id, tc).then((r) => settle(r === 'joined' ? 'playing' : 'timeout'));
+        } else {
+          settle('timeout');
+        }
+      },
     });
 
     const checkAbort = setInterval(() => {
       if (matchmakerAbort && !settled) {
         clearInterval(checkAbort);
         clearTimeout(hostTimeout);
-        try { hostPeer.destroy(); } catch {}
+        try { state.online.peer && state.online.peer.destroy(); } catch {}
         settle('timeout');
       }
     }, 500);
@@ -1989,26 +2052,40 @@ function attemptJoinSlot(id, tc) {
   return new Promise((resolve) => {
     let settled = false;
     const settle = (val) => { if (!settled) { settled = true; resolve(val); } };
-    const guestPeer = new Peer(PEER_CONFIG);
-    const timeout = setTimeout(() => {
-      try { guestPeer.destroy(); } catch {}
+    let timeout = setTimeout(() => {
+      try { state.online.peer && state.online.peer.destroy(); } catch {}
       settle('failed');
     }, 5000);
 
-    guestPeer.on('open', () => {
-      const conn = guestPeer.connect(id, { reliable: true });
-      state.online.peer = guestPeer;
-      state.online.role = 'guest';
-      state.online.roomId = id;
-      conn.on('open', () => {
+    makePeer(null, {
+      onOpen: () => {
         clearTimeout(timeout);
-        state.timeCategory = tc;
-        setupConnection(conn, 'guest');
-        settle('joined');
-      });
-      conn.on('error', () => { clearTimeout(timeout); try { guestPeer.destroy(); } catch {} settle('failed'); });
+        timeout = setTimeout(() => {
+          try { state.online.peer && state.online.peer.destroy(); } catch {}
+          settle('failed');
+        }, 5000);
+        const peer = state.online.peer;
+        state.online.role = 'guest';
+        state.online.roomId = id;
+        const conn = peer.connect(id, { reliable: true });
+        conn.on('open', () => {
+          clearTimeout(timeout);
+          state.timeCategory = tc;
+          setupConnection(conn, 'guest');
+          settle('joined');
+        });
+        conn.on('error', () => {
+          clearTimeout(timeout);
+          try { peer.destroy(); } catch {}
+          settle('failed');
+        });
+      },
+      onError: () => {
+        clearTimeout(timeout);
+        try { state.online.peer && state.online.peer.destroy(); } catch {}
+        settle('failed');
+      },
     });
-    guestPeer.on('error', () => { clearTimeout(timeout); try { guestPeer.destroy(); } catch {} settle('failed'); });
   });
 }
 
